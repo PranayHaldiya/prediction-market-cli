@@ -1,0 +1,7 @@
+.firecrawl/
+.tmp-config/
+target/
+.env
+.env.*
+*.log
+.DS_Store
