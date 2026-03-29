@@ -79,6 +79,18 @@ pub enum TradeCommands {
         #[command(subcommand)]
         command: TradeAccountCommands,
     },
+    Balance {
+        #[arg(long)]
+        venue: Option<String>,
+    },
+    Positions {
+        #[arg(long)]
+        venue: Option<String>,
+    },
+    Orders {
+        #[command(subcommand)]
+        command: TradeOrdersCommands,
+    },
     Preview {
         market_id: String,
         #[arg(long, default_value = "Yes")]
@@ -125,6 +137,21 @@ pub enum TradeAccountCommands {
     CreateUser {
         #[arg(long)]
         save: bool,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum TradeOrdersCommands {
+    List {
+        #[arg(long)]
+        venue: Option<String>,
+    },
+    Cancel {
+        order_id: String,
+    },
+    CancelAll {
+        #[arg(long)]
+        venue: Option<String>,
     },
 }
 

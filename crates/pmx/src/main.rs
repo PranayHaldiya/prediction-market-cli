@@ -6,8 +6,9 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use pmx_core::config::AppConfig;
 use pmx_core::domain::{
-    Market, MarketQuery, MarketStatus, Orderbook, OrderbookQuery, TradeOrderType, TradePlacement,
-    TradePreview, TradePreviewRequest, TradeSide, TradingUser,
+    CancelOrdersResult, Market, MarketQuery, MarketStatus, Orderbook, OrderbookQuery,
+    TradeOrderType, TradePlacement, TradePreview, TradePreviewRequest, TradeSide, TradingBalance,
+    TradingOrder, TradingPosition, TradingUser,
 };
 use pmx_core::error::AppError;
 use pmx_core::output::{OutputEnvelope, OutputMode};
@@ -15,11 +16,14 @@ use pmx_core::providers::{
     DataProvider, MarketDataProvider, OrderbookProvider, PredexonTradingClient, ProviderCatalog,
     ProviderDescriptor,
 };
-use pmx_core::trading::{preview_trade, validate_trade_request};
+use pmx_core::trading::{
+    enforce_execution_venue_policy, enforce_risk_limits, estimate_market_exposure,
+    estimate_market_shares, preview_trade, validate_trade_request,
+};
 
 use crate::cli::{
     Cli, CliTradeOrderType, CliTradeSide, Commands, ConfigCommands, MarketCommands,
-    OrderbookCommands, TradeAccountCommands, TradeCommands, VenueCommands,
+    OrderbookCommands, TradeAccountCommands, TradeCommands, TradeOrdersCommands, VenueCommands,
 };
 
 fn main() -> Result<()> {
@@ -64,18 +68,12 @@ fn main() -> Result<()> {
                 let provider = DataProvider::from_config(&config.data)?;
                 let query = MarketQuery { limit, search };
                 let markets = provider.list_markets(&query)?;
-                render(
-                    cli.output,
-                    OutputEnvelope::new("open markets from Predexon", markets),
-                )
+                render(cli.output, OutputEnvelope::new("open markets", markets))
             }
             MarketCommands::Get { market_id } => {
                 let provider = DataProvider::from_config(&config.data)?;
                 let market = provider.get_market(&market_id)?;
-                render(
-                    cli.output,
-                    OutputEnvelope::new("market detail from Predexon", market),
-                )
+                render(cli.output, OutputEnvelope::new("market detail", market))
             }
         },
         Commands::Orderbook { command } => match command {
@@ -92,7 +90,7 @@ fn main() -> Result<()> {
                 let orderbook = provider.get_orderbook(&market_id, &query)?;
                 render(
                     cli.output,
-                    OutputEnvelope::new("latest orderbook snapshot from Predexon", orderbook),
+                    OutputEnvelope::new("latest orderbook snapshot", orderbook),
                 )
             }
         },
@@ -132,6 +130,52 @@ fn main() -> Result<()> {
                     render(cli.output, OutputEnvelope::new(description, trading_user))
                 }
             },
+            TradeCommands::Balance { venue } => {
+                let client = PredexonTradingClient::from_config(&config.data)?;
+                let user_id = require_trading_user_id(&config)?;
+                let balances = client.get_balance(&user_id, venue.as_deref())?;
+                render(
+                    cli.output,
+                    OutputEnvelope::new("trading balances", balances),
+                )
+            }
+            TradeCommands::Positions { venue } => {
+                let client = PredexonTradingClient::from_config(&config.data)?;
+                let user_id = require_trading_user_id(&config)?;
+                let positions = client.get_positions(&user_id, venue.as_deref())?;
+                render(
+                    cli.output,
+                    OutputEnvelope::new("trading positions", positions),
+                )
+            }
+            TradeCommands::Orders { command } => {
+                let client = PredexonTradingClient::from_config(&config.data)?;
+                let user_id = require_trading_user_id(&config)?;
+
+                match command {
+                    TradeOrdersCommands::List { venue } => {
+                        let orders = client.list_orders(&user_id, venue.as_deref())?;
+                        render(
+                            cli.output,
+                            OutputEnvelope::new("open trading orders", orders),
+                        )
+                    }
+                    TradeOrdersCommands::Cancel { order_id } => {
+                        let result = client.cancel_order(&user_id, &order_id)?;
+                        render(
+                            cli.output,
+                            OutputEnvelope::new("trading order cancelled", result),
+                        )
+                    }
+                    TradeOrdersCommands::CancelAll { venue } => {
+                        let result = client.cancel_all_orders(&user_id, venue.as_deref())?;
+                        render(
+                            cli.output,
+                            OutputEnvelope::new("open trading orders cancelled", result),
+                        )
+                    }
+                }
+            }
             TradeCommands::Preview {
                 market_id,
                 outcome,
@@ -204,8 +248,64 @@ fn main() -> Result<()> {
                 let preview = preview_trade(&request, &market, &orderbook);
                 let mut validation_errors = preview.validation_errors.clone();
                 validate_trade_request(&request, &mut validation_errors);
+                let mut placement_notes = vec![
+                    "placement uses Predexon trading with venue=polymarket".to_string(),
+                    format!("orderbook snapshot timestamp_ms={}", orderbook.timestamp_ms),
+                ];
+                enforce_execution_venue_policy(
+                    &config.data,
+                    "polymarket",
+                    &mut validation_errors,
+                    &mut placement_notes,
+                );
+                enforce_risk_limits(
+                    &config.data,
+                    &request,
+                    &preview,
+                    &mut validation_errors,
+                    &mut placement_notes,
+                );
 
                 let configured_user_id = config.data.predexon_user_id.clone();
+                let current_positions = if let Some(user_id) = configured_user_id.as_deref() {
+                    match PredexonTradingClient::from_config(&config.data)
+                        .and_then(|client| client.get_positions(user_id, Some("polymarket")))
+                    {
+                        Ok(positions) => Some(positions),
+                        Err(error) => {
+                            if config.data.max_market_exposure_usdc.is_some() && !dry_run {
+                                validation_errors.push(format!(
+                                    "unable to evaluate market exposure before live placement: {error}"
+                                ));
+                            }
+                            placement_notes.push(format!(
+                                "market exposure check could not load current positions: {error}"
+                            ));
+                            None
+                        }
+                    }
+                } else {
+                    None
+                };
+                let (current_market_exposure_usdc, projected_market_exposure_usdc) =
+                    estimate_market_exposure(
+                        &config.data,
+                        &request,
+                        &preview,
+                        &orderbook.token_id,
+                        current_positions.as_deref(),
+                        &mut validation_errors,
+                        &mut placement_notes,
+                    );
+                let (current_market_shares, projected_market_shares) = estimate_market_shares(
+                    &config.data,
+                    &request,
+                    &preview,
+                    &orderbook.token_id,
+                    current_positions.as_deref(),
+                    &mut validation_errors,
+                    &mut placement_notes,
+                );
 
                 if !dry_run && !yes {
                     validation_errors.push(
@@ -235,13 +335,14 @@ fn main() -> Result<()> {
                     size: request.size,
                     amount: request.amount,
                     price: request.price,
+                    current_market_exposure_usdc,
+                    projected_market_exposure_usdc,
+                    current_market_shares,
+                    projected_market_shares,
                     dry_run,
                     submitted: false,
                     validation_errors,
-                    notes: vec![
-                        "placement uses Predexon trading with venue=polymarket".to_string(),
-                        format!("orderbook snapshot timestamp_ms={}", orderbook.timestamp_ms),
-                    ],
+                    notes: placement_notes,
                     provider_order_id: None,
                     raw_response: None,
                 };
@@ -325,6 +426,38 @@ impl RenderTable for pmx_core::config::ConfigFile {
         println!(
             "predexon_user_id: {}",
             self.predexon_user_id.as_deref().unwrap_or("-")
+        );
+        println!(
+            "max_order_notional_usdc: {}",
+            self.max_order_notional_usdc
+                .map(|value| format!("{value:.4}"))
+                .unwrap_or_else(|| "-".to_string())
+        );
+        println!(
+            "max_order_shares: {}",
+            self.max_order_shares
+                .map(|value| format!("{value:.4}"))
+                .unwrap_or_else(|| "-".to_string())
+        );
+        println!(
+            "max_market_exposure_usdc: {}",
+            self.max_market_exposure_usdc
+                .map(|value| format!("{value:.4}"))
+                .unwrap_or_else(|| "-".to_string())
+        );
+        println!(
+            "max_market_shares: {}",
+            self.max_market_shares
+                .map(|value| format!("{value:.4}"))
+                .unwrap_or_else(|| "-".to_string())
+        );
+        println!(
+            "allowed_execution_venues: {}",
+            self.allowed_execution_venues
+                .as_ref()
+                .map(|venues| venues.join(","))
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "-".to_string())
         );
     }
 }
@@ -477,6 +610,74 @@ impl RenderTable for TradingUser {
     }
 }
 
+impl RenderTable for Vec<TradingOrder> {
+    fn render_table(&self) {
+        println!(
+            "{:<20} {:<12} {:<8} {:<8} {:<10} {:<26} TOKEN",
+            "ORDER ID", "VENUE", "SIDE", "STATUS", "PRICE", "CREATED AT"
+        );
+        for order in self {
+            println!(
+                "{:<20} {:<12} {:<8} {:<8} {:<10} {:<26} {}",
+                truncate(&order.order_id, 20),
+                order.venue,
+                order.side,
+                order.status.as_deref().unwrap_or("-"),
+                order.price.as_deref().unwrap_or("-"),
+                order.created_at.as_deref().unwrap_or("-"),
+                truncate(&order.token_id, 20),
+            );
+        }
+    }
+}
+
+impl RenderTable for CancelOrdersResult {
+    fn render_table(&self) {
+        println!("Provider: {}", self.provider);
+        println!("User ID: {}", self.user_id);
+        println!("Venue: {}", self.venue.as_deref().unwrap_or("-"));
+        if let Some(order_id) = &self.order_id {
+            println!("Order ID: {order_id}");
+        }
+        if let Some(cancelled) = self.cancelled {
+            println!("Cancelled: {cancelled}");
+        }
+    }
+}
+
+impl RenderTable for Vec<TradingBalance> {
+    fn render_table(&self) {
+        println!("{:<12} {:<12} {:<12} TOTAL", "VENUE", "AVAILABLE", "LOCKED");
+        for balance in self {
+            println!(
+                "{:<12} {:<12} {:<12} {}",
+                balance.venue, balance.available, balance.locked, balance.total
+            );
+        }
+    }
+}
+
+impl RenderTable for Vec<TradingPosition> {
+    fn render_table(&self) {
+        println!(
+            "{:<12} {:<10} {:<12} {:<10} {:<10} {:<10} TITLE",
+            "VENUE", "OUTCOME", "SIZE", "STATUS", "VALUE", "PNL"
+        );
+        for position in self {
+            println!(
+                "{:<12} {:<10} {:<12} {:<10} {:<10} {:<10} {}",
+                position.venue,
+                position.outcome,
+                position.size,
+                position.status,
+                position.current_value.as_deref().unwrap_or("-"),
+                position.pnl.as_deref().unwrap_or("-"),
+                truncate(&position.title, 64),
+            );
+        }
+    }
+}
+
 impl RenderTable for TradePlacement {
     fn render_table(&self) {
         println!("Provider: {}", self.provider);
@@ -496,6 +697,18 @@ impl RenderTable for TradePlacement {
         }
         if let Some(value) = self.price {
             println!("Price: {:.4}", value);
+        }
+        if let Some(value) = self.current_market_exposure_usdc {
+            println!("Current Market Exposure USDC: {:.4}", value);
+        }
+        if let Some(value) = self.projected_market_exposure_usdc {
+            println!("Projected Market Exposure USDC: {:.4}", value);
+        }
+        if let Some(value) = self.current_market_shares {
+            println!("Current Market Shares: {:.4}", value);
+        }
+        if let Some(value) = self.projected_market_shares {
+            println!("Projected Market Shares: {:.4}", value);
         }
         println!("Dry Run: {}", self.dry_run);
         println!("Submitted: {}", self.submitted);
@@ -563,6 +776,26 @@ fn run_config_init(config: &mut AppConfig) -> Result<()> {
         }
     }
 
+    if config.data.max_order_notional_usdc.is_none() {
+        config.data.max_order_notional_usdc = Some(25.0);
+    }
+
+    if config.data.max_order_shares.is_none() {
+        config.data.max_order_shares = Some(100.0);
+    }
+
+    if config.data.max_market_exposure_usdc.is_none() {
+        config.data.max_market_exposure_usdc = Some(100.0);
+    }
+
+    if config.data.max_market_shares.is_none() {
+        config.data.max_market_shares = Some(100.0);
+    }
+
+    if config.data.allowed_execution_venues.is_none() {
+        config.data.allowed_execution_venues = Some(vec!["polymarket".to_string()]);
+    }
+
     Ok(())
 }
 
@@ -573,6 +806,19 @@ fn set_config_field(config: &mut AppConfig, field: &str, value: String) -> Resul
         "predexon_api_key" => config.data.predexon_api_key = Some(value),
         "predexon_trading_api_key" => config.data.predexon_trading_api_key = Some(value),
         "predexon_user_id" => config.data.predexon_user_id = Some(value),
+        "max_order_notional_usdc" => config.data.max_order_notional_usdc = Some(value.parse()?),
+        "max_order_shares" => config.data.max_order_shares = Some(value.parse()?),
+        "max_market_exposure_usdc" => config.data.max_market_exposure_usdc = Some(value.parse()?),
+        "max_market_shares" => config.data.max_market_shares = Some(value.parse()?),
+        "allowed_execution_venues" => {
+            let venues = value
+                .split(',')
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(ToString::to_string)
+                .collect();
+            config.data.allowed_execution_venues = Some(venues);
+        }
         other => return Err(AppError::InvalidConfigField(other.to_string()).into()),
     }
 
@@ -631,4 +877,12 @@ fn extract_provider_order_id(value: &serde_json::Value) -> Option<String> {
             })
         })
         .map(ToString::to_string)
+}
+
+fn require_trading_user_id(config: &AppConfig) -> Result<String> {
+    config.data.predexon_user_id.clone().ok_or_else(|| {
+        anyhow::anyhow!(
+            "missing config.predexon_user_id; run `pmx trade account create-user --save` first"
+        )
+    })
 }

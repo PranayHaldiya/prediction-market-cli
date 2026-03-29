@@ -41,6 +41,11 @@ pub struct ConfigFile {
     pub predexon_api_key: Option<String>,
     pub predexon_trading_api_key: Option<String>,
     pub predexon_user_id: Option<String>,
+    pub max_order_notional_usdc: Option<f64>,
+    pub max_order_shares: Option<f64>,
+    pub max_market_exposure_usdc: Option<f64>,
+    pub max_market_shares: Option<f64>,
+    pub allowed_execution_venues: Option<Vec<String>>,
 }
 
 pub fn default_config_path() -> PathBuf {

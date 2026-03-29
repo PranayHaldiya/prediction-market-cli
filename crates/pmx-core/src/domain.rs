@@ -105,12 +105,62 @@ pub struct TradePlacement {
     pub size: Option<f64>,
     pub amount: Option<f64>,
     pub price: Option<f64>,
+    pub current_market_exposure_usdc: Option<f64>,
+    pub projected_market_exposure_usdc: Option<f64>,
+    pub current_market_shares: Option<f64>,
+    pub projected_market_shares: Option<f64>,
     pub dry_run: bool,
     pub submitted: bool,
     pub validation_errors: Vec<String>,
     pub notes: Vec<String>,
     pub provider_order_id: Option<String>,
     pub raw_response: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TradingOrder {
+    pub order_id: String,
+    pub venue: String,
+    pub token_id: String,
+    pub side: String,
+    pub outcome: Option<String>,
+    pub amount: Option<String>,
+    pub price: Option<String>,
+    pub status: Option<String>,
+    pub created_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CancelOrdersResult {
+    pub provider: String,
+    pub user_id: String,
+    pub venue: Option<String>,
+    pub cancelled: Option<u64>,
+    pub order_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TradingBalance {
+    pub venue: String,
+    pub available: String,
+    pub locked: String,
+    pub total: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TradingPosition {
+    pub venue: String,
+    pub token_id: Option<String>,
+    pub ticker: Option<String>,
+    pub title: String,
+    pub outcome: String,
+    pub size: String,
+    pub status: String,
+    pub result: Option<String>,
+    pub average_price: Option<String>,
+    pub current_price: Option<String>,
+    pub current_value: Option<String>,
+    pub pnl: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]

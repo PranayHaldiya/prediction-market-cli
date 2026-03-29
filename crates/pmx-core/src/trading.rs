@@ -1,5 +1,7 @@
+use crate::config::ConfigFile;
 use crate::domain::{
     Market, Orderbook, TradeOrderType, TradePreview, TradePreviewRequest, TradeSide,
+    TradingPosition,
 };
 
 const MIN_MARKET_BUY_USDC: f64 = 1.0;
@@ -191,6 +193,220 @@ pub fn validate_trade_request(request: &TradePreviewRequest, errors: &mut Vec<St
             }
         }
     }
+}
+
+pub fn enforce_execution_venue_policy(
+    config: &ConfigFile,
+    venue: &str,
+    errors: &mut Vec<String>,
+    notes: &mut Vec<String>,
+) {
+    let Some(allowed) = config.allowed_execution_venues.as_ref() else {
+        return;
+    };
+
+    let normalized_venue = venue.trim().to_ascii_lowercase();
+    let normalized_allowed: Vec<String> = allowed
+        .iter()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect();
+
+    notes.push(format!(
+        "execution venue policy active: allowed_execution_venues={}",
+        normalized_allowed.join(",")
+    ));
+
+    if !normalized_allowed.is_empty() && !normalized_allowed.contains(&normalized_venue) {
+        errors.push(format!(
+            "execution venue '{venue}' is blocked by allowed_execution_venues policy"
+        ));
+    }
+}
+
+pub fn enforce_risk_limits(
+    config: &ConfigFile,
+    request: &TradePreviewRequest,
+    preview: &TradePreview,
+    errors: &mut Vec<String>,
+    notes: &mut Vec<String>,
+) {
+    let estimated_notional =
+        preview
+            .estimated_usdc
+            .or_else(|| match (request.size, request.price) {
+                (Some(size), Some(price)) => Some(size * price),
+                _ => None,
+            });
+    let estimated_shares = preview.estimated_shares.or(request.size);
+
+    if let Some(limit) = config.max_order_notional_usdc {
+        notes.push(format!(
+            "risk limit active: max_order_notional_usdc={limit:.4}"
+        ));
+        if let Some(notional) = estimated_notional {
+            if notional > limit {
+                errors.push(format!(
+                    "estimated order notional {notional:.4} exceeds max_order_notional_usdc {limit:.4}"
+                ));
+            }
+        }
+    }
+
+    if let Some(limit) = config.max_order_shares {
+        notes.push(format!("risk limit active: max_order_shares={limit:.4}"));
+        if let Some(shares) = estimated_shares {
+            if shares > limit {
+                errors.push(format!(
+                    "estimated order size {shares:.4} exceeds max_order_shares {limit:.4}"
+                ));
+            }
+        }
+    }
+}
+
+pub fn estimate_market_exposure(
+    config: &ConfigFile,
+    request: &TradePreviewRequest,
+    preview: &TradePreview,
+    token_id: &str,
+    positions: Option<&[TradingPosition]>,
+    errors: &mut Vec<String>,
+    notes: &mut Vec<String>,
+) -> (Option<f64>, Option<f64>) {
+    let Some(limit) = config.max_market_exposure_usdc else {
+        return (None, None);
+    };
+
+    notes.push(format!(
+        "risk limit active: max_market_exposure_usdc={limit:.4}"
+    ));
+
+    let current_exposure = if let Some(positions) = positions {
+        positions
+            .iter()
+            .filter(|position| position.token_id.as_deref() == Some(token_id))
+            .filter_map(position_exposure_usdc)
+            .sum::<f64>()
+    } else {
+        notes.push(
+            "market exposure estimate is assuming current exposure is 0 because position state was unavailable"
+                .to_string(),
+        );
+        0.0
+    };
+
+    let order_notional = intended_order_notional(request, preview).unwrap_or(0.0);
+    let projected_exposure = match request.side {
+        TradeSide::Buy => current_exposure + order_notional,
+        TradeSide::Sell => (current_exposure - order_notional).max(0.0),
+    };
+
+    if projected_exposure > limit {
+        errors.push(format!(
+            "projected market exposure {projected_exposure:.4} exceeds max_market_exposure_usdc {limit:.4}"
+        ));
+    }
+
+    (
+        Some(round4(current_exposure)),
+        Some(round4(projected_exposure)),
+    )
+}
+
+pub fn estimate_market_shares(
+    config: &ConfigFile,
+    request: &TradePreviewRequest,
+    preview: &TradePreview,
+    token_id: &str,
+    positions: Option<&[TradingPosition]>,
+    errors: &mut Vec<String>,
+    notes: &mut Vec<String>,
+) -> (Option<f64>, Option<f64>) {
+    let Some(limit) = config.max_market_shares else {
+        return (None, None);
+    };
+
+    notes.push(format!("risk limit active: max_market_shares={limit:.4}"));
+
+    let current_shares = if let Some(positions) = positions {
+        positions
+            .iter()
+            .filter(|position| position.token_id.as_deref() == Some(token_id))
+            .filter_map(position_size_shares)
+            .sum::<f64>()
+    } else {
+        notes.push(
+            "market share estimate is assuming current shares are 0 because position state was unavailable"
+                .to_string(),
+        );
+        0.0
+    };
+
+    let order_shares = intended_order_shares(request, preview).unwrap_or(0.0);
+    let projected_shares = match request.side {
+        TradeSide::Buy => current_shares + order_shares,
+        TradeSide::Sell => (current_shares - order_shares).max(0.0),
+    };
+
+    if projected_shares > limit {
+        errors.push(format!(
+            "projected market shares {projected_shares:.4} exceed max_market_shares {limit:.4}"
+        ));
+    }
+
+    (Some(round4(current_shares)), Some(round4(projected_shares)))
+}
+
+fn intended_order_notional(request: &TradePreviewRequest, preview: &TradePreview) -> Option<f64> {
+    match (request.side, request.order_type) {
+        (TradeSide::Buy, TradeOrderType::Market) => request.amount.or(preview.estimated_usdc),
+        (TradeSide::Sell, TradeOrderType::Market) => preview.estimated_usdc,
+        (_, TradeOrderType::Limit) => match (request.size, request.price) {
+            (Some(size), Some(price)) => Some(size * price),
+            _ => preview.estimated_usdc,
+        },
+    }
+}
+
+fn intended_order_shares(request: &TradePreviewRequest, preview: &TradePreview) -> Option<f64> {
+    match (request.side, request.order_type) {
+        (TradeSide::Buy, TradeOrderType::Market) => preview.estimated_shares,
+        (TradeSide::Sell, TradeOrderType::Market) => request.size.or(preview.estimated_shares),
+        (_, TradeOrderType::Limit) => request.size.or(preview.estimated_shares),
+    }
+}
+
+fn position_exposure_usdc(position: &TradingPosition) -> Option<f64> {
+    position
+        .current_value
+        .as_deref()
+        .and_then(parse_numeric)
+        .or_else(|| {
+            let size = parse_numeric(position.size.as_str())?;
+            let price = position
+                .current_price
+                .as_deref()
+                .and_then(parse_numeric)
+                .or_else(|| position.average_price.as_deref().and_then(parse_numeric))?;
+            Some(size * price)
+        })
+}
+
+fn position_size_shares(position: &TradingPosition) -> Option<f64> {
+    parse_numeric(position.size.as_str())
+}
+
+fn parse_numeric(value: &str) -> Option<f64> {
+    let cleaned: String = value
+        .chars()
+        .filter(|ch| ch.is_ascii_digit() || matches!(ch, '.' | '-'))
+        .collect();
+    cleaned.parse().ok()
+}
+
+fn round4(value: f64) -> f64 {
+    (value * 10_000.0).round() / 10_000.0
 }
 
 fn is_tick_aligned(price: f64) -> bool {

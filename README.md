@@ -27,6 +27,11 @@ TUI work is intentionally deferred until the CLI surface is stronger.
 - `config-path`
 - `trade account show`
 - `trade account create-user [--save]`
+- `trade balance`
+- `trade positions`
+- `trade orders list`
+- `trade orders cancel <order_id>`
+- `trade orders cancel-all`
 - `trade preview ...`
 - `trade place ... --dry-run`
 - `trade place ... --yes`
@@ -39,18 +44,30 @@ Read-side functionality is currently backed by `Predexon`:
 - market detail lookup
 - orderbook snapshot lookup
 
+There is now also native `Polymarket` read support:
+
+- Gamma markets API for market discovery and detail lookup
+- CLOB order book API for native orderbook reads
+
 Trading support is partially wired:
 
 - local order validation
 - local preview against the latest fetched orderbook snapshot
 - guarded placement flow
 - explicit `--dry-run` and `--yes` separation
+- config-backed per-order notional and share limits
+- config-backed per-market exposure limits
+- config-backed per-market share limits
+- execution venue allowlisting
+- account state surfaces for balances and positions
+- order management for listing and canceling open orders
 
 Live order submission is intentionally protected by prerequisites:
 
 - configured trading API key
 - persisted trading `user_id`
 - explicit `--yes`
+- configured per-order risk caps
 
 ## Project Layout
 
@@ -85,6 +102,11 @@ Supported config fields right now:
 - `predexon_api_key`
 - `predexon_trading_api_key`
 - `predexon_user_id`
+- `max_order_notional_usdc`
+- `max_order_shares`
+- `max_market_exposure_usdc`
+- `max_market_shares`
+- `allowed_execution_venues`
 
 Initialize config interactively:
 
@@ -102,6 +124,22 @@ Set a field directly:
 
 ```bash
 cargo run -p pmx -- config set predexon_api_key <your_key>
+```
+
+Switch to native Polymarket reads:
+
+```bash
+cargo run -p pmx -- config set default_data_provider polymarket
+```
+
+Risk caps can also be configured directly:
+
+```bash
+cargo run -p pmx -- config set max_order_notional_usdc 25
+cargo run -p pmx -- config set max_order_shares 100
+cargo run -p pmx -- config set max_market_exposure_usdc 100
+cargo run -p pmx -- config set max_market_shares 100
+cargo run -p pmx -- config set allowed_execution_venues polymarket
 ```
 
 For local testing, you can override the config directory:
@@ -136,6 +174,11 @@ List markets:
 cargo run -p pmx -- markets list --limit 10
 ```
 
+The same command surface works with either:
+
+- `default_data_provider=predexon`
+- `default_data_provider=polymarket`
+
 Get one market:
 
 ```bash
@@ -166,6 +209,36 @@ Create a trading user and save it:
 cargo run -p pmx -- trade account create-user --save
 ```
 
+Get balances:
+
+```bash
+cargo run -p pmx -- trade balance
+```
+
+Get positions:
+
+```bash
+cargo run -p pmx -- trade positions
+```
+
+List open orders:
+
+```bash
+cargo run -p pmx -- trade orders list
+```
+
+Cancel one order:
+
+```bash
+cargo run -p pmx -- trade orders cancel <order_id>
+```
+
+Cancel all open orders:
+
+```bash
+cargo run -p pmx -- trade orders cancel-all
+```
+
 ## Output Modes
 
 The CLI supports both human-readable table output and structured JSON output.
@@ -189,12 +262,11 @@ This is a core design requirement so the CLI can also be used by scripts and oth
 
 ## Known Limits Right Now
 
-- read-side support is effectively Predexon-first
+- read-side support currently covers Predexon plus native Polymarket, but execution is still Predexon-first
 - no TUI yet
 - no streaming/watch mode yet
-- no order cancel/list flow yet
 - no native Polymarket or Kalshi execution adapter yet
-- risk controls are still minimal and focused on provider-side constraints plus confirmation gating
+- risk controls are still early-stage and currently limited to venue allowlisting, per-order caps, per-market USDC/share caps, and confirmation gating
 
 ## Roadmap
 
